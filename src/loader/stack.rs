@@ -28,13 +28,32 @@ pub(crate) const PASSTHROUGH: &[usize] = &[
     /* AT_GID */ 14, /* AT_EGID */
     16, /* AT_HWCAP */ 17, /* AT_CLKTCK */ 23, /* AT_SECURE */ AT_HWCAP2,
     29, /* AT_HWCAP3 */
-    30, /* AT_HWCAP4 */ 33, /* AT_SYSINFO_EHDR */ 51, /* AT_MINSIGSTKSZ */
+    30, /* AT_HWCAP4 */ 32, /* AT_SYSINFO: i386 vsyscall entry */
+    33, /* AT_SYSINFO_EHDR */ 51, /* AT_MINSIGSTKSZ */
 ];
 
 #[cfg(target_arch = "x86_64")]
 const PLATFORM: &CStr = c"x86_64";
 #[cfg(target_arch = "aarch64")]
 const PLATFORM: &CStr = c"aarch64";
+#[cfg(target_arch = "x86")]
+const PLATFORM: &CStr = c"i686";
+#[cfg(target_arch = "arm")]
+const PLATFORM: &CStr = c"v7l";
+
+/// The host's `AT_PLATFORM` string (e.g. `v7l` or `v8l` on ARM), or the
+/// architecture's usual one.
+fn platform() -> Vec<u8> {
+    host_auxv()
+        .iter()
+        .find(|&&(k, v)| k == AT_PLATFORM && v != 0)
+        // SAFETY: the kernel's AT_PLATFORM points at a NUL-terminated string
+        // on the initial stack, which stays mapped.
+        .map(|&(_, v)| unsafe { CStr::from_ptr(v as *const _) })
+        .unwrap_or(PLATFORM)
+        .to_bytes_with_nul()
+        .to_vec()
+}
 
 const STACK_SIZE: usize = 1 << 20;
 
@@ -99,7 +118,7 @@ pub(crate) fn build(
     let mut random = [0u8; 16];
     sys::getrandom(&mut random)?;
     let random = push(&random);
-    let platform = push(PLATFORM.to_bytes_with_nul());
+    let platform = push(&platform());
     let execfn = push(argv0.to_bytes_with_nul());
     let env_ptrs: Vec<usize> = env.iter().map(|e| push(e.to_bytes_with_nul())).collect();
     let argv0 = push(argv0.to_bytes_with_nul());

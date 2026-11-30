@@ -101,6 +101,16 @@ pub(crate) unsafe fn write_bind_thunk(dst: *mut u8, func: usize, data: usize) {
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), dst, THUNK_SIZE) };
 }
 
+/// x86 keeps instruction fetch coherent with stores: nothing to do.
+pub(crate) fn flush_code(_rw: usize, _rx: usize, _len: usize) {}
+
+/// Nothing to prepare before booting `ld.so` on this thread.
+pub(crate) fn before_boot() {}
+
+pub(crate) fn after_boot() -> Result<(), &'static str> {
+    Ok(())
+}
+
 /// Crash immediately, without touching std or any libc.
 pub(crate) fn trap() -> ! {
     // SAFETY: raises SIGILL.
@@ -253,8 +263,8 @@ core::arch::global_asm!(
     "mov rsi, [rsp + 200]",
     "mov rdx, rbx",
     "mov rcx, r12",
-    "call {enter_foreign}",    // -> rax = foreign TP, rdx = host TP
-    "mov rbx, rdx",
+    "call {enter_foreign}",    // -> rax = foreign TP
+    "mov rbx, qword ptr fs:[0]", // host TP, kept across the call
     "mov rsi, rax",
     set_fs_rsi!(),
     restore_args!(),

@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // trampolines are x86_64-only so far
-
 //! The boundary between host and foreign code: which thread pointer each side
 //! runs with.
 //!
@@ -30,7 +28,8 @@ use std::time::{Duration, Instant};
 use crate::arch;
 use crate::sys;
 
-/// Shared with the trampolines: the offsets of the first four fields are fixed.
+/// Shared with the trampolines: the first four fields are at fixed offsets,
+/// one word apart (`boot_tp`, `cur_host_tp`, `getspecific`, `key`).
 #[repr(C)]
 pub(crate) struct Gate {
     /// Foreign thread pointer of the bootstrap TCB (set once booted).
@@ -155,11 +154,14 @@ extern "C" fn park(donor: *const Donor) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+/// Two callee-saved registers a trampoline borrows across the call (x86_64:
+/// rbx, r12; aarch64: x19, x20; i386: ebx, esi; arm: r4, r5).
+pub(crate) type Regs = [usize; 2];
+
 struct Frame {
     gate: *const Gate,
     ret: usize,
-    rbx: usize,
-    r12: usize,
+    regs: Regs,
     /// Outbound on the bootstrap TCB: previous `cur_host_tp`. Inbound: the
     /// foreign TP to restore.
     saved_tp: usize,
@@ -450,12 +452,6 @@ impl Gate {
     }
 }
 
-#[repr(C)]
-pub(crate) struct TpPair {
-    foreign: usize,
-    host: usize,
-}
-
 fn push(frame: Frame) {
     STATE.with(|s| s.borrow_mut().frames.push(frame));
 }
@@ -466,13 +462,14 @@ fn pop() -> Frame {
         .expect("dldota: trampoline frame stack underflow")
 }
 
-/// Outbound entry: pick the foreign thread to run as, park the caller's state.
+/// Outbound entry: pick the foreign thread to run as, park the caller's
+/// state. Returns the foreign thread pointer to switch to.
 pub(crate) extern "C" fn enter_foreign(
     gate: *const Gate,
     ret: usize,
-    rbx: usize,
-    r12: usize,
-) -> TpPair {
+    r0: usize,
+    r1: usize,
+) -> usize {
     // SAFETY: thunks are built with a pointer to a gate that outlives them.
     let gate = unsafe { &*gate };
     let host = arch::thread_pointer();
@@ -487,15 +484,14 @@ pub(crate) extern "C" fn enter_foreign(
     push(Frame {
         gate,
         ret,
-        rbx,
-        r12,
+        regs: [r0, r1],
         saved_tp,
         locked,
     });
-    TpPair { foreign, host }
+    foreign
 }
 
-/// Outbound return: `out` = [return address, rbx, r12].
+/// Outbound return: `out` = [return address, regs...].
 pub(crate) extern "C" fn leave_foreign(out: *mut [usize; 3]) {
     let frame = pop();
     if frame.locked {
@@ -505,30 +501,29 @@ pub(crate) extern "C" fn leave_foreign(out: *mut [usize; 3]) {
         gate.release();
     }
     // SAFETY: the trampoline passes a 3-word scratch area.
-    unsafe { out.write([frame.ret, frame.rbx, frame.r12]) };
+    unsafe { out.write([frame.ret, frame.regs[0], frame.regs[1]]) };
 }
 
 /// Inbound entry (callback), already switched to the host TP.
 pub(crate) extern "C" fn enter_host(
     gate: *const Gate,
     ret: usize,
-    rbx: usize,
-    r12: usize,
+    r0: usize,
+    r1: usize,
     foreign_tp: usize,
 ) {
     push(Frame {
         gate,
         ret,
-        rbx,
-        r12,
+        regs: [r0, r1],
         saved_tp: foreign_tp,
         locked: false,
     });
 }
 
-/// Inbound return: `out` = [return address, rbx, r12, foreign TP].
+/// Inbound return: `out` = [return address, regs..., foreign TP].
 pub(crate) extern "C" fn leave_host(out: *mut [usize; 4]) {
     let frame = pop();
     // SAFETY: the trampoline passes a 4-word scratch area.
-    unsafe { out.write([frame.ret, frame.rbx, frame.r12, frame.saved_tp]) };
+    unsafe { out.write([frame.ret, frame.regs[0], frame.regs[1], frame.saved_tp]) };
 }

@@ -1,4 +1,5 @@
-//! Minimal ELF64 parsing for the images we map ourselves (the interpreter).
+//! Minimal ELF parsing for the images we map ourselves (the interpreter), in
+//! the host's class: ELF64 on 64-bit targets, ELF32 on 32-bit ones.
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -15,13 +16,67 @@ pub(crate) const PT_GNU_STACK: u32 = 0x6474_e551;
 pub(crate) const PF_X: u32 = 1;
 pub(crate) const PF_W: u32 = 2;
 pub(crate) const PF_R: u32 = 4;
-pub(crate) const PHDR_SIZE: usize = 56;
 const ET_DYN: u16 = 3;
+
+/// Whether the host (and so every image we handle) is ELF64.
+pub(crate) const IS_64: bool = cfg!(target_pointer_width = "64");
+/// `EI_CLASS` of the host: ELFCLASS64 or ELFCLASS32.
+const CLASS: u8 = if IS_64 { 2 } else { 1 };
+/// Size of a program header (`Elf64_Phdr` / `Elf32_Phdr`).
+pub(crate) const PHDR_SIZE: usize = if IS_64 { 56 } else { 32 };
+/// Size of the ELF header.
+pub(crate) const EHDR_SIZE: usize = if IS_64 { 64 } else { 52 };
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) const EM_HOST: u16 = 62; // EM_X86_64
 #[cfg(target_arch = "aarch64")]
 pub(crate) const EM_HOST: u16 = 183; // EM_AARCH64
+#[cfg(target_arch = "x86")]
+pub(crate) const EM_HOST: u16 = 3; // EM_386
+#[cfg(target_arch = "arm")]
+pub(crate) const EM_HOST: u16 = 40; // EM_ARM
+
+/// ELF header fields we read: `(e_entry, e_phoff, e_phentsize, e_phnum)`.
+fn ehdr(image: &[u8]) -> Option<(u64, usize, usize, usize)> {
+    Some(if IS_64 {
+        (
+            u64_at(image, 24)?,
+            u64_at(image, 32)? as usize,
+            u16_at(image, 54)? as usize,
+            u16_at(image, 56)? as usize,
+        )
+    } else {
+        (
+            u32_at(image, 24)? as u64,
+            u32_at(image, 28)? as usize,
+            u16_at(image, 42)? as usize,
+            u16_at(image, 44)? as usize,
+        )
+    })
+}
+
+/// The program header at `o`, in the host's class.
+fn phdr_at(image: &[u8], o: usize) -> Option<Phdr> {
+    Some(if IS_64 {
+        Phdr {
+            p_type: u32_at(image, o)?,
+            p_flags: u32_at(image, o + 4)?,
+            p_offset: u64_at(image, o + 8)?,
+            p_vaddr: u64_at(image, o + 16)?,
+            p_filesz: u64_at(image, o + 32)?,
+            p_memsz: u64_at(image, o + 40)?,
+        }
+    } else {
+        Phdr {
+            p_type: u32_at(image, o)?,
+            p_offset: u32_at(image, o + 4)? as u64,
+            p_vaddr: u32_at(image, o + 8)? as u64,
+            p_filesz: u32_at(image, o + 16)? as u64,
+            p_memsz: u32_at(image, o + 20)? as u64,
+            p_flags: u32_at(image, o + 24)?,
+        }
+    })
+}
 
 fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
@@ -44,37 +99,27 @@ pub(crate) struct Phdr {
     pub p_memsz: u64,
 }
 
-/// Validate the ELF header (64-bit, little-endian, host machine) and return
-/// the program headers.
+/// Validate the ELF header (host class, little-endian, host machine) and
+/// return the program headers.
 pub(crate) fn phdrs(image: &[u8]) -> Result<Vec<Phdr>> {
     const BAD: Error = Error::InvalidElf("truncated header");
     if image.get(..4) != Some(b"\x7fELF") {
         return Err(Error::InvalidElf("bad magic"));
     }
-    if image.get(4) != Some(&2) || image.get(5) != Some(&1) {
-        return Err(Error::InvalidElf("not ELF64 little-endian"));
+    if image.get(4) != Some(&CLASS) || image.get(5) != Some(&1) {
+        return Err(Error::InvalidElf(
+            "not a little-endian ELF of the host's class",
+        ));
     }
     if u16_at(image, 18).ok_or(BAD)? != EM_HOST {
         return Err(Error::InvalidElf("wrong machine"));
     }
-    let phoff = u64_at(image, 32).ok_or(BAD)? as usize;
-    let phentsize = u16_at(image, 54).ok_or(BAD)? as usize;
-    let phnum = u16_at(image, 56).ok_or(BAD)? as usize;
-    if phentsize < 56 {
+    let (_, phoff, phentsize, phnum) = ehdr(image).ok_or(BAD)?;
+    if phentsize < PHDR_SIZE {
         return Err(Error::InvalidElf("bad e_phentsize"));
     }
     (0..phnum)
-        .map(|i| {
-            let o = phoff + i * phentsize;
-            Some(Phdr {
-                p_type: u32_at(image, o)?,
-                p_flags: u32_at(image, o + 4)?,
-                p_offset: u64_at(image, o + 8)?,
-                p_vaddr: u64_at(image, o + 16)?,
-                p_filesz: u64_at(image, o + 32)?,
-                p_memsz: u64_at(image, o + 40)?,
-            })
-        })
+        .map(|i| phdr_at(image, phoff + i * phentsize))
         .collect::<Option<_>>()
         .ok_or(Error::InvalidElf("truncated program headers"))
 }
@@ -133,7 +178,7 @@ pub(crate) fn map_image(file: &File, image: &[u8], page: usize) -> Result<Mapped
     if u16_at(image, 16).ok_or(BAD)? != ET_DYN {
         return Err(Error::InvalidElf("interpreter is not ET_DYN"));
     }
-    let e_entry = u64_at(image, 24).ok_or(BAD)? as usize;
+    let e_entry = ehdr(image).ok_or(BAD)?.0 as usize;
     let loads: Vec<Phdr> = phdrs(image)?
         .into_iter()
         .filter(|p| p.p_type == PT_LOAD)
@@ -235,4 +280,14 @@ pub(crate) fn map_image(file: &File, image: &[u8], page: usize) -> Result<Mapped
         region: (start, span),
         entry: bias + e_entry,
     })
+}
+
+/// Bytes covering the ELF header and program headers of an image whose
+/// header is `header` (at least `EHDR_SIZE` bytes), if it is an ELF image.
+pub(crate) fn headers_len(header: &[u8]) -> Option<usize> {
+    if header.get(..4)? != b"\x7fELF" {
+        return None;
+    }
+    let (_, phoff, phentsize, phnum) = ehdr(header)?;
+    Some(phoff + phnum * phentsize)
 }

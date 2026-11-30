@@ -50,6 +50,54 @@ mod nr {
     pub const BRK: usize = 214;
 }
 
+#[cfg(target_arch = "x86")]
+mod nr {
+    pub const WRITE: usize = 4;
+    pub const CLOSE: usize = 6;
+    pub const MMAP: usize = 192; // mmap2: offset in 4 KiB units
+    pub const MPROTECT: usize = 125;
+    pub const MUNMAP: usize = 91;
+    pub const RT_SIGPROCMASK: usize = 175;
+    pub const FTRUNCATE: usize = 93;
+    pub const PRCTL: usize = 172;
+    pub const SET_TID_ADDRESS: usize = 258;
+    pub const SET_ROBUST_LIST: usize = 311;
+    pub const GET_ROBUST_LIST: usize = 312;
+    pub const GETRANDOM: usize = 355;
+    pub const MEMFD_CREATE: usize = 356;
+    pub const FUTEX: usize = 240;
+    pub const GETPID: usize = 20;
+    pub const GETTID: usize = 224;
+    pub const TGKILL: usize = 270;
+    pub const RT_SIGACTION: usize = 174;
+    pub const BRK: usize = 45;
+    pub const SET_THREAD_AREA: usize = 243;
+}
+
+#[cfg(target_arch = "arm")]
+mod nr {
+    pub const WRITE: usize = 4;
+    pub const CLOSE: usize = 6;
+    pub const MMAP: usize = 192; // mmap2: offset in 4 KiB units
+    pub const MPROTECT: usize = 125;
+    pub const MUNMAP: usize = 91;
+    pub const RT_SIGPROCMASK: usize = 175;
+    pub const FTRUNCATE: usize = 93;
+    pub const PRCTL: usize = 172;
+    pub const SET_TID_ADDRESS: usize = 256;
+    pub const SET_ROBUST_LIST: usize = 338;
+    pub const GET_ROBUST_LIST: usize = 339;
+    pub const GETRANDOM: usize = 384;
+    pub const MEMFD_CREATE: usize = 385;
+    pub const FUTEX: usize = 240;
+    pub const GETPID: usize = 20;
+    pub const GETTID: usize = 224;
+    pub const TGKILL: usize = 268;
+    pub const RT_SIGACTION: usize = 174;
+    pub const BRK: usize = 45;
+    pub const CACHEFLUSH: usize = 0xf0002; // __ARM_NR_cacheflush
+}
+
 pub(crate) const PROT_NONE: usize = 0;
 pub(crate) const PROT_READ: usize = 1;
 pub(crate) const PROT_WRITE: usize = 2;
@@ -96,6 +144,47 @@ unsafe fn raw(n: usize, a: [usize; 6]) -> isize {
     ret
 }
 
+/// i386: `int 0x80` with arguments in ebx, ecx, edx, esi, edi, ebp. LLVM
+/// reserves esi and ebp, so those are loaded from memory around the call.
+#[cfg(target_arch = "x86")]
+unsafe fn raw(n: usize, a: [usize; 6]) -> isize {
+    let ret: isize;
+    let rest = [a[3], a[4], a[5]];
+    // SAFETY: the caller upholds the contract of syscall `n`.
+    unsafe {
+        core::arch::asm!(
+            "push ebp",
+            "push esi",
+            "mov esi, [edi]",
+            "mov ebp, [edi + 8]",
+            "mov edi, [edi + 4]",
+            "int 0x80",
+            "pop esi",
+            "pop ebp",
+            inlateout("eax") n as isize => ret,
+            in("ebx") a[0], in("ecx") a[1], in("edx") a[2],
+            inout("edi") rest.as_ptr() => _,
+        )
+    };
+    ret
+}
+
+/// ARM EABI: `svc 0` with the number in r7.
+#[cfg(target_arch = "arm")]
+unsafe fn raw(n: usize, a: [usize; 6]) -> isize {
+    let ret: isize;
+    // SAFETY: the caller upholds the contract of syscall `n`.
+    unsafe {
+        core::arch::asm!(
+            "svc 0",
+            in("r7") n,
+            inlateout("r0") a[0] as isize => ret,
+            in("r1") a[1], in("r2") a[2], in("r3") a[3], in("r4") a[4], in("r5") a[5],
+        )
+    };
+    ret
+}
+
 unsafe fn syscall(n: usize, args: [usize; 6]) -> io::Result<usize> {
     // SAFETY: forwarded to the caller.
     let ret = unsafe { raw(n, args) };
@@ -116,6 +205,12 @@ pub(crate) unsafe fn mmap(
     fd: i32,
     off: usize,
 ) -> io::Result<usize> {
+    // 32-bit targets only have mmap2, which takes the offset in 4 KiB units.
+    let off = if cfg!(target_pointer_width = "32") {
+        off / 4096
+    } else {
+        off
+    };
     // SAFETY: forwarded to the caller.
     unsafe {
         syscall(
@@ -320,14 +415,15 @@ pub(crate) fn thread_alive(tid: i32) -> bool {
     !matches!(r, Err(e) if e.raw_os_error() == Some(ESRCH))
 }
 
-/// The kernel's `struct sigaction` (x86_64 and aarch64 both have sa_restorer).
+/// The kernel's `struct sigaction` for `rt_sigaction` (every supported
+/// architecture has `sa_restorer`; the mask is two words on 32-bit ones).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct KSigaction {
     pub handler: usize,
-    pub flags: u64,
+    pub flags: usize,
     pub restorer: usize,
-    pub mask: u64,
+    pub mask: [usize; 8 / size_of::<usize>()],
 }
 
 pub(crate) fn sigaction_get(sig: usize) -> Option<KSigaction> {
@@ -359,4 +455,34 @@ pub(crate) unsafe fn sigaction_set(sig: usize, act: &KSigaction) {
 pub(crate) fn current_brk() -> usize {
     // SAFETY: brk(0) only queries.
     unsafe { syscall(nr::BRK, [0; 6]) }.unwrap_or(0)
+}
+
+/// i386: install `base` as the TLS descriptor `entry` of the calling thread
+/// (`set_thread_area`). An `entry` of `u32::MAX` lets the kernel pick a free
+/// one; returns the entry used. `base == None` clears the entry.
+#[cfg(target_arch = "x86")]
+pub(crate) fn set_thread_area(entry: u32, base: Option<usize>) -> io::Result<u32> {
+    // struct user_desc: entry_number, base_addr, limit, then flag bits
+    // seg_32bit(0) contents(1-2) read_exec_only(3) limit_in_pages(4)
+    // seg_not_present(5) useable(6).
+    let mut desc: [u32; 4] = match base {
+        Some(base) => [entry, base as u32, 0xfffff, 0x51],
+        None => [entry, 0, 0, 0x28],
+    };
+    // SAFETY: the kernel reads and updates one user_desc.
+    unsafe {
+        syscall(
+            nr::SET_THREAD_AREA,
+            [desc.as_mut_ptr() as usize, 0, 0, 0, 0, 0],
+        )
+    }?;
+    Ok(desc[0])
+}
+
+/// ARM: make freshly written code at `start..end` visible to instruction
+/// fetch (`cacheflush`).
+#[cfg(target_arch = "arm")]
+pub(crate) fn cacheflush(start: usize, end: usize) {
+    // SAFETY: only maintains caches over our own mapping.
+    let _ = unsafe { syscall(nr::CACHEFLUSH, [start, end, 0, 0, 0, 0]) };
 }

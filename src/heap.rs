@@ -69,8 +69,9 @@ struct Header {
     /// Segments: next segment. Large: neighbours in the large list.
     next: usize,
     prev: usize,
-    _pad: [usize; 2],
+    _pad: [u8; PAD],
 }
+const PAD: usize = HDR - 8 - 5 * size_of::<usize>();
 const _: () = assert!(size_of::<Header>() == HDR);
 
 struct State {
@@ -202,7 +203,7 @@ impl Heap {
                         map_len: SEG,
                         next: s.segments,
                         prev: 0,
-                        _pad: [0; 2],
+                        _pad: [0; PAD],
                     })
                 };
                 s.segments = seg;
@@ -240,7 +241,7 @@ impl Heap {
                 map_len: len,
                 next: s.large,
                 prev: 0,
-                _pad: [0; 2],
+                _pad: [0; PAD],
             });
             if s.large != 0 {
                 (*(s.large as *mut Header)).prev = hdr;

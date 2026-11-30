@@ -14,10 +14,6 @@ type DlSym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 type Strlen = unsafe extern "C" fn(*const c_char) -> usize;
 
 #[test]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    ignore = "loader bootstrap not implemented on this architecture yet"
-)]
 fn wrap_pointer_returned_by_foreign_code() {
     let ctx = context();
     let libc = global(&ctx);

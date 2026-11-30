@@ -45,6 +45,7 @@ impl Thunks {
         let (rw, rx) = self.slot()?;
         // SAFETY: a fresh slot in the writable view.
         unsafe { arch::write_bind_thunk(rw as *mut u8, func, data) };
+        arch::flush_code(rw, rx, arch::THUNK_SIZE);
         Ok(rx)
     }
 
@@ -70,6 +71,7 @@ impl Thunks {
         let (rw, rx) = self.slot()?;
         // SAFETY: a fresh slot in the writable view.
         unsafe { arch::write_thunk(rw as *mut u8, target, gate as *const Gate as usize, tramp) };
+        arch::flush_code(rw, rx, arch::THUNK_SIZE);
         self.cache.insert((target, tramp), rx);
         Ok(rx)
     }

@@ -24,10 +24,6 @@ const EBADF: c_int = 9;
 const THREADS: usize = 8;
 
 #[test]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    ignore = "loader bootstrap not implemented on this architecture yet"
-)]
 fn host_threads_are_distinct_foreign_threads() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = context();
@@ -103,10 +99,6 @@ fn host_threads_are_distinct_foreign_threads() {
 
 /// A host thread blocked inside a foreign call doesn't keep the others out.
 #[test]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    ignore = "loader bootstrap not implemented on this architecture yet"
-)]
 fn foreign_calls_run_concurrently() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = context();

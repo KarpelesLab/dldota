@@ -14,24 +14,37 @@
 
 use std::ffi::CStr;
 
-use super::elf::{PF_R, PF_W, PHDR_SIZE, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR};
+use super::elf::{
+    IS_64, PF_R, PF_W, PHDR_SIZE, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_PHDR,
+};
 use crate::arch;
 use crate::error::Result;
 use crate::sys;
 
-const DT_NULL: u64 = 0;
-const DT_NEEDED: u64 = 1;
-const DT_HASH: u64 = 4;
-const DT_STRTAB: u64 = 5;
-const DT_SYMTAB: u64 = 6;
-const DT_RELA: u64 = 7;
-const DT_RELASZ: u64 = 8;
-const DT_RELAENT: u64 = 9;
-const DT_STRSZ: u64 = 10;
-const DT_SYMENT: u64 = 11;
-const DT_DEBUG: u64 = 21;
+const DT_NULL: usize = 0;
+const DT_NEEDED: usize = 1;
+const DT_HASH: usize = 4;
+const DT_STRTAB: usize = 5;
+const DT_SYMTAB: usize = 6;
+const DT_RELA: usize = 7;
+const DT_RELASZ: usize = 8;
+const DT_RELAENT: usize = 9;
+const DT_STRSZ: usize = 10;
+const DT_SYMENT: usize = 11;
+const DT_REL: usize = 17;
+const DT_RELSZ: usize = 18;
+const DT_RELENT: usize = 19;
+const DT_DEBUG: usize = 21;
 /// STB_GLOBAL << 4 | STT_FUNC
 const GLOBAL_FUNC: u8 = 0x12;
+/// A machine word (`ElfN_Addr`, `ElfN_Xword`...).
+const WORD: usize = size_of::<usize>();
+/// `Elf64_Sym` / `Elf32_Sym`.
+const SYM_SIZE: usize = if IS_64 { 24 } else { 16 };
+/// i386 and 32-bit ARM loaders only understand `REL` relocations (the addend
+/// lives in the relocated word); the 64-bit ones use `RELA`.
+const RELA: bool = IS_64;
+const REL_SIZE: usize = if RELA { 3 * WORD } else { 2 * WORD };
 
 pub(crate) struct Stub {
     /// The block: `(start, len)`. Also the object's load bias.
@@ -45,7 +58,7 @@ pub(crate) struct Stub {
     pub debug_slot: usize,
 }
 
-/// Byte buffer with 8-byte aligned appends.
+/// Byte buffer with word-aligned appends.
 #[derive(Default)]
 struct Buf(Vec<u8>);
 
@@ -65,18 +78,41 @@ impl Buf {
     fn u32(&mut self, v: u32) {
         self.put(&v.to_le_bytes());
     }
-    fn u64(&mut self, v: u64) {
-        self.put(&v.to_le_bytes());
+    /// A word of the host's ELF class.
+    fn word(&mut self, v: usize) -> usize {
+        self.put(&v.to_le_bytes())
     }
-    fn phdr(&mut self, p_type: u32, flags: u32, off: usize, size: usize, align: u64) {
+    fn phdr(&mut self, p_type: u32, flags: u32, off: usize, size: usize, align: usize) {
         self.u32(p_type);
-        self.u32(flags);
-        self.u64(off as u64); // p_offset
-        self.u64(off as u64); // p_vaddr
-        self.u64(off as u64); // p_paddr
-        self.u64(size as u64); // p_filesz
-        self.u64(size as u64); // p_memsz
-        self.u64(align);
+        if IS_64 {
+            self.u32(flags);
+        }
+        self.word(off); // p_offset
+        self.word(off); // p_vaddr
+        self.word(off); // p_paddr
+        self.word(size); // p_filesz
+        self.word(size); // p_memsz
+        if !IS_64 {
+            self.u32(flags);
+        }
+        self.word(align);
+    }
+    /// A symbol; returns the offset of its `st_value`.
+    fn sym(&mut self, name: u32, info: u8, shndx: u16) -> usize {
+        self.u32(name);
+        if IS_64 {
+            self.put(&[info, 0]);
+            self.u16(shndx);
+            let value = self.word(0);
+            self.word(0); // st_size
+            value
+        } else {
+            let value = self.word(0);
+            self.word(0); // st_size
+            self.put(&[info, 0]);
+            self.u16(shndx);
+            value
+        }
     }
 }
 
@@ -116,24 +152,16 @@ pub(crate) fn build(
     let strsz = b.0.len() - strtab_off;
 
     let symtab_off = b.align();
-    b.put(&[0; 24]); // index 0: the null symbol
+    b.put(&[0; SYM_SIZE]); // index 0: the null symbol
     for &name in &import_names {
-        b.u32(name as u32);
-        b.put(&[GLOBAL_FUNC, 0]); // st_info, st_other
-        b.u16(0); // SHN_UNDEF
-        b.u64(0); // st_value
-        b.u64(0); // st_size
+        b.sym(name as u32, GLOBAL_FUNC, 0); // SHN_UNDEF
     }
     // Defined symbols: any section index but SHN_UNDEF/SHN_ABS, so every
     // loader adds the load bias to st_value; patched once the block is mapped.
-    let mut def_values = vec![];
-    for &name in &def_names {
-        b.u32(name as u32);
-        b.put(&[GLOBAL_FUNC, 0]);
-        b.u16(1);
-        def_values.push(b.put(&[0; 8]));
-        b.u64(0);
-    }
+    let def_values: Vec<usize> = def_names
+        .iter()
+        .map(|&name| b.sym(name as u32, GLOBAL_FUNC, 1))
+        .collect();
 
     // SysV hash with a single bucket chaining every symbol: lookups into this
     // object stay correct whatever the hash function says.
@@ -146,28 +174,40 @@ pub(crate) fn build(
     }
 
     let got_off = b.align();
-    b.put(&vec![0; imports.len() * 8]);
+    b.put(&vec![0; imports.len() * WORD]);
 
-    let rela_off = b.align();
+    // GLOB_DAT relocations: the GOT slot gets the symbol's address. With
+    // REL, the implicit addend is the slot's current value, 0.
+    let rel_off = b.align();
     for i in 0..imports.len() {
-        b.u64((got_off + i * 8) as u64); // r_offset
-        b.u64((((i + 1) as u64) << 32) | arch::R_GLOB_DAT as u64); // r_info
-        b.u64(0); // r_addend
+        b.word(got_off + i * WORD); // r_offset
+        let sym = i + 1;
+        if RELA {
+            b.word((((sym as u64) << 32) | arch::R_GLOB_DAT as u64) as usize); // r_info
+            b.word(0); // r_addend
+        } else {
+            b.word((sym << 8) | arch::R_GLOB_DAT as usize); // r_info
+        }
     }
-    let relasz = b.0.len() - rela_off;
+    let relsz = b.0.len() - rel_off;
 
     let dynamic_off = b.align();
     let mut dynamic = vec![];
-    dynamic.extend(needed_names.iter().map(|&n| (DT_NEEDED, n as u64)));
+    dynamic.extend(needed_names.iter().map(|&n| (DT_NEEDED, n)));
+    let (dt_rel, dt_relsz, dt_relent) = if RELA {
+        (DT_RELA, DT_RELASZ, DT_RELAENT)
+    } else {
+        (DT_REL, DT_RELSZ, DT_RELENT)
+    };
     dynamic.extend([
-        (DT_HASH, hash_off as u64),
-        (DT_STRTAB, strtab_off as u64),
-        (DT_STRSZ, strsz as u64),
-        (DT_SYMTAB, symtab_off as u64),
-        (DT_SYMENT, 24),
-        (DT_RELA, rela_off as u64),
-        (DT_RELASZ, relasz as u64),
-        (DT_RELAENT, 24),
+        (DT_HASH, hash_off),
+        (DT_STRTAB, strtab_off),
+        (DT_STRSZ, strsz),
+        (DT_SYMTAB, symtab_off),
+        (DT_SYMENT, SYM_SIZE),
+        (dt_rel, rel_off),
+        (dt_relsz, relsz),
+        (dt_relent, REL_SIZE),
         (DT_DEBUG, 0),
         (DT_NULL, 0),
     ]);
@@ -176,17 +216,18 @@ pub(crate) fn build(
             .iter()
             .position(|&(tag, _)| tag == DT_DEBUG)
             .unwrap()
-            * 16
-        + 8;
-    for (tag, val) in &dynamic {
-        b.u64(*tag);
-        b.u64(*val);
+            * 2
+            * WORD
+        + WORD;
+    for &(tag, val) in &dynamic {
+        b.word(tag);
+        b.word(val);
     }
     let dynamic_size = b.0.len() - dynamic_off;
     let total = b.0.len();
 
     let mut headers = Buf::default();
-    headers.phdr(PT_PHDR, PF_R, 0, PHNUM * PHDR_SIZE, 8);
+    headers.phdr(PT_PHDR, PF_R, 0, PHNUM * PHDR_SIZE, WORD);
     headers.phdr(
         PT_INTERP,
         PF_R,
@@ -194,8 +235,8 @@ pub(crate) fn build(
         interp.to_bytes_with_nul().len(),
         1,
     );
-    headers.phdr(PT_LOAD, PF_R | PF_W, 0, total, page as u64);
-    headers.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic_off, dynamic_size, 8);
+    headers.phdr(PT_LOAD, PF_R | PF_W, 0, total, page);
+    headers.phdr(PT_DYNAMIC, PF_R | PF_W, dynamic_off, dynamic_size, WORD);
     headers.phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 16);
     b.0[..headers.0.len()].copy_from_slice(&headers.0);
 
@@ -213,7 +254,7 @@ pub(crate) fn build(
         )
     }?;
     for (&at, &(_, addr)) in def_values.iter().zip(defs) {
-        b.0[at..at + 8].copy_from_slice(&(addr.wrapping_sub(start) as u64).to_le_bytes());
+        b.0[at..at + WORD].copy_from_slice(&addr.wrapping_sub(start).to_le_bytes());
     }
     // SAFETY: `total <= len`, freshly mapped.
     unsafe { std::ptr::copy_nonoverlapping(b.0.as_ptr(), start as *mut u8, total) };

@@ -216,6 +216,7 @@ pub(crate) fn boot(
         .collect();
     let brk_guard = (flavor == Flavor::Musl).then(|| block_brk(page)).flatten();
     let signals = sys::sigprocmask_set(!0)?;
+    arch::before_boot();
 
     let mut state = BootState {
         host_tp: arch::thread_pointer(),
@@ -256,6 +257,7 @@ pub(crate) fn boot(
         // SAFETY: our own guard page; musl has made its brk decision by now.
         let _ = unsafe { sys::munmap(guard, page) };
     }
+    arch::after_boot().map_err(Error::Unimplemented)?;
     debug!(
         "back from ld.so: foreign TP {:#x}, rtld_fini {:#x}",
         state.foreign_tp, state.rtld_fini
@@ -298,6 +300,18 @@ const WELL_KNOWN: &[&str] = &[
 ];
 #[cfg(target_arch = "aarch64")]
 const WELL_KNOWN: &[&str] = &["/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-aarch64.so.1"];
+#[cfg(target_arch = "x86")]
+const WELL_KNOWN: &[&str] = &[
+    "/lib/ld-linux.so.2",
+    "/lib32/ld-linux.so.2",
+    "/lib/ld-musl-i386.so.1",
+];
+#[cfg(target_arch = "arm")]
+const WELL_KNOWN: &[&str] = &[
+    "/lib/ld-linux-armhf.so.3",
+    "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+    "/lib/ld-musl-armhf.so.1",
+];
 
 /// Locate the system dynamic loader: `PT_INTERP` of a system binary of our
 /// architecture first, then well-known paths.
@@ -363,7 +377,8 @@ pub(crate) unsafe fn loaded_objects(booted: &Booted) -> Vec<LoadedObject> {
         .map_or(0, |&(_, v)| v);
     let mut out = vec![];
     // SAFETY: ld.so stored &r_debug in the stub's DT_DEBUG; glibc's r_debug
-    // and musl's `debug` share the layout {int version; link_map *map; ...},
+    // and musl's `debug` share the layout {int version; link_map *map; ...}
+    // (`map` at one pointer's offset, after padding on 64-bit targets),
     // and link_map/dso both start {base, name, dynamic, next, prev}.
     unsafe {
         let r_debug = *(booted.debug_slot as *const usize);
@@ -371,7 +386,7 @@ pub(crate) unsafe fn loaded_objects(booted: &Booted) -> Vec<LoadedObject> {
             debug!("no r_debug: cannot enumerate loaded objects");
             return out;
         }
-        let mut map = *((r_debug + 8) as *const usize);
+        let mut map = *((r_debug + size_of::<usize>()) as *const usize);
         while map != 0 {
             let words = map as *const usize;
             let (base, name, dynamic, next) = (*words, *words.add(1), *words.add(2), *words.add(3));
@@ -381,7 +396,15 @@ pub(crate) unsafe fn loaded_objects(booted: &Booted) -> Vec<LoadedObject> {
                         .to_bytes()
                         .windows(4)
                         .any(|w| w == b"vdso"));
-            if base != booted.ld_base && base != booted.stub_base && !is_vdso {
+            // musl lists the vDSO with an empty name (and, when it is linked
+            // at its run-time address, a zero base).
+            let unnamed = name == 0 || *(name as *const u8) == 0;
+            if base != booted.ld_base
+                && base != booted.stub_base
+                && !is_vdso
+                && !unnamed
+                && base != 0
+            {
                 out.push(LoadedObject {
                     base,
                     dynamic,
@@ -398,15 +421,10 @@ pub(crate) unsafe fn loaded_objects(booted: &Booted) -> Vec<LoadedObject> {
 /// ELF header (mapped at `base` for objects linked at address 0).
 unsafe fn mapped_span(base: usize) -> Option<(usize, usize)> {
     // SAFETY: the caller passes a mapped object; its first page is readable.
-    let header = unsafe { std::slice::from_raw_parts(base as *const u8, 64) };
-    if header[..4] != *b"\x7fELF" {
-        return None;
-    }
-    let phoff = u64::from_le_bytes(header[32..40].try_into().ok()?) as usize;
-    let phentsize = u16::from_le_bytes(header[54..56].try_into().ok()?) as usize;
-    let phnum = u16::from_le_bytes(header[56..58].try_into().ok()?) as usize;
+    let header = unsafe { std::slice::from_raw_parts(base as *const u8, elf::EHDR_SIZE) };
+    let len = elf::headers_len(header)?;
     // SAFETY: program headers live in the first mapped page(s).
-    let image = unsafe { std::slice::from_raw_parts(base as *const u8, phoff + phnum * phentsize) };
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
     let page = page_size();
     let loads = elf::phdrs(image)
         .ok()?
