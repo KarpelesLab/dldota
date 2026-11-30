@@ -12,7 +12,7 @@ into the process, boots it as the kernel would, and exposes its
 `dlopen`/`dlsym`. Calls into loaded code go through trampolines that switch the
 thread pointer, so the host runtime and the system libc can coexist.
 
-Status: working on x86_64 and aarch64 (glibc and musl systems): boot, `dlopen`/`dlsym`,
+Status: working on x86_64, aarch64 and i686 (glibc and musl systems): boot, `dlopen`/`dlsym`,
 calls and callbacks with thread-pointer switching, a foreign thread per host
 thread (so host threads call foreign code concurrently, each with its own
 `errno` and thread-local data), a per-context heap that serves every foreign
