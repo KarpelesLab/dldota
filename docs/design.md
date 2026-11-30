@@ -56,7 +56,8 @@ already. So we **synthesize the main program in memory**:
 - `PT_PHDR` (so `ld.so` computes `l_addr`), one `PT_LOAD` covering the block,
   `PT_DYNAMIC`, `PT_GNU_STACK`
 - `.dynamic`: `DT_NEEDED libc.so.6` (plus `libdl.so.2` for glibc < 2.34),
-  `DT_STRTAB`/`DT_SYMTAB`/`DT_RELA`, and `DT_DEBUG` so gdb sees the link map
+  `DT_STRTAB`/`DT_SYMTAB`/`DT_RELA` (`DT_REL` on i386 and 32-bit ARM, whose
+  loaders have no RELA support), and `DT_DEBUG` so gdb sees the link map
 - `R_*_GLOB_DAT` relocations for `dlopen`, `dlsym`, `dlclose`, `dlerror`,
   `dladdr`, `dlinfo`, `pthread_create`, ... into a GOT we own
 - **definitions** (`.dynsym` entries pointing at our code) for the symbols we
@@ -116,13 +117,16 @@ Prior art mostly stops at "printf works." These are the issues we must handle.
 ### 1. Thread pointer (TLS)
 
 `ld.so` installs its own TCB (`arch_prctl(ARCH_SET_FS)` on x86_64, `tpidr_el0`
-on aarch64). Every glibc function assumes TP points to a glibc TCB; every
+on aarch64, a GDT TLS descriptor selected by `%gs` on i386, `set_tls` for
+TPIDRURO on 32-bit ARM). Every glibc function assumes TP points to a glibc TCB; every
 host function assumes the host TCB. So **every call crossing the boundary must
 switch TP**, in both directions:
 
 - **Outbound** (host → foreign): each `dlsym` result is wrapped in a
-  per-symbol stub (`mov r11, target; jmp tramp` / `ldr x16, ...; b tramp`) placed
-  in an RX page owned by the context. The shared trampoline must not touch
+  per-symbol stub placed in an RX page owned by the context. It loads the
+  target and the context's gate into registers no argument travels in (r10/r11
+  on x86_64, x16/x17 on aarch64, ecx/edx on i386, r12 on ARM) and jumps to the
+  trampoline. The shared trampoline must not touch
   argument registers or stack arguments, so variadic functions and many arguments
   work. It keeps the return address and host TP in a per-thread side area
   (host TLS reached at a fixed TP offset, since static executables use the
@@ -132,7 +136,18 @@ switch TP**, in both directions:
   (`dldota_callback()` in C).
 - **Cost:** `arch_prctl` is a syscall. With FSGSBASE (`AT_HWCAP2` bit 1, Linux
   5.9+), `wrfsbase` is a single instruction. On aarch64, `msr tpidr_el0` is
-  cheap.
+  cheap. On 32-bit ARM, TPIDRURO is read-only to user space: both directions
+  are a `set_tls` syscall.
+- **i386:** the host and `ld.so` each take one of the thread's three GDT TLS
+  descriptors (`set_thread_area` with entry -1 picks the first free one), and
+  threads created by foreign code inherit the foreign entry number from
+  `%gs`. Switching to the host just reloads `%gs` with the host selector;
+  switching to a foreign TCB points this thread's foreign descriptor at it
+  (`set_thread_area`, a syscall) and reloads `%gs`. Before each boot the
+  booting thread's non-host descriptors are cleared, so every context's
+  `ld.so` takes the same entry. (An LDT entry per TCB would avoid the syscall,
+  but foreign `pthread_create` passes `%gs >> 3` to `clone` as a GDT entry
+  number, which an LDT selector would break.)
 
 ### 2. Threads
 
@@ -178,7 +193,7 @@ rules out most of std) or be rejected/documented. This is an open question.
 
 | State | Who touches it | Mitigation |
 |---|---|---|
-| FS base / `tpidr_el0` | ld.so | save/restore around bootstrap and every call (above) |
+| FS base / `tpidr_el0` / `%gs` descriptor / TPIDRURO | ld.so | save/restore around bootstrap and every call (above) |
 | `set_tid_address` | glibc init (for the bootstrap thread) | `prctl(PR_GET_TID_ADDRESS)` before, restore after. Otherwise musl's `pthread_join` on that thread can hang |
 | `set_robust_list` | glibc init | save (`get_robust_list`) / restore |
 | rseq | glibc ≥ 2.35 registers it | disabled with `GLIBC_TUNABLES=glibc.pthread.rseq=0` (the TCB must be unmappable at unload) |
@@ -312,8 +327,11 @@ doesn't depend on which libc the host uses.
 
 ## Targets
 
-- First: x86_64 and aarch64 Linux, with glibc or musl systems as the *foreign*
-  side
+- Linux on x86_64, aarch64, i686 and armv7 (hard-float), with glibc or musl
+  systems as the *foreign* side
+- Tested in CI as static musl hosts against Debian (glibc) and Alpine (musl)
+  containers of each architecture (`scripts/cross-tests.sh`); armv7 runs
+  under qemu-user
 - Later: riscv64
 
 ## First spikes

@@ -12,7 +12,7 @@ into the process, boots it as the kernel would, and exposes its
 `dlopen`/`dlsym`. Calls into loaded code go through trampolines that switch the
 thread pointer, so the host runtime and the system libc can coexist.
 
-Status: working on x86_64, aarch64 and i686 (glibc and musl systems): boot, `dlopen`/`dlsym`,
+Status: working on x86_64, aarch64, i686 and armv7 (glibc and musl systems): boot, `dlopen`/`dlsym`,
 calls and callbacks with thread-pointer switching, a foreign thread per host
 thread (so host threads call foreign code concurrently, each with its own
 `errno` and thread-local data), a per-context heap that serves every foreign
@@ -28,4 +28,9 @@ Tests also run from a fully static, libc-free host built with
 [fullrust](https://github.com/KarpelesLab/fullrust), against both glibc and
 musl system loaders: `scripts/fullrust-tests.sh`.
 
-Supported: Linux on x86_64 and aarch64. MSRV 1.95.
+Supported: Linux on x86_64, aarch64, i686 and armv7 (hard-float). MSRV 1.95.
+
+The same tests run as static musl binaries against each architecture's glibc
+(Debian) and musl (Alpine) loaders in containers, under qemu-user for foreign
+architectures: `scripts/cross-tests.sh <target>`, e.g.
+`scripts/cross-tests.sh armv7-unknown-linux-musleabihf`.

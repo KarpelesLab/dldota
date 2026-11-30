@@ -12,7 +12,12 @@ categories = ["os::linux-apis", "external-ffi-bindings"]
 
 [package.metadata.docs.rs]
 # Linux-only crate: skip docs.rs's default non-Linux targets.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+]
 
 [lib]
 # rlib for Rust consumers, staticlib (libdldota.a) for C consumers.

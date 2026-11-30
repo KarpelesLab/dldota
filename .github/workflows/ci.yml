@@ -59,6 +59,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           - { os: ubuntu-latest, target: i686-unknown-linux-musl }
+          - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf }
     steps:
       - uses: actions/checkout@v7
 
@@ -94,6 +95,8 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           # 32-bit x86 containers run natively on x86_64.
           - { os: ubuntu-latest, target: i686-unknown-linux-musl }
+          # The arm64 runners can't execute 32-bit ARM code: emulate it.
+          - { os: ubuntu-latest, target: armv7-unknown-linux-musleabihf, qemu: arm }
     steps:
       - uses: actions/checkout@v7
 
